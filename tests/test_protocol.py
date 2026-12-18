@@ -41,6 +41,22 @@ class ParseBatteryFrame(unittest.TestCase):
     def test_short_frame_is_none(self):
         self.assertIsNone(core._parse_frame(b"\x05\x00"))
 
+    def test_online_flag_zero(self):
+        # 05 00 00 38 01 00：键盘离线=1、鼠标离线=0 -> 无线在线
+        self.assertEqual(core._parse_status(bytes([0x05, 0, 0, 0x38, 0x01, 0x00])), (0x38, False))
+
+    def test_mouse_offline_flag(self):
+        # 鼠标休眠时接收器仍会回报电量，但 [5] 置 1，必须识别为离线
+        self.assertEqual(core._parse_status(bytes([0x05, 0, 0, 0x38, 0x00, 0x01])), (0x38, True))
+
+    def test_missing_offline_byte_defaults_online(self):
+        # 旧测试的 4 字节短帧仍按在线处理
+        self.assertEqual(core._parse_status(bytes([0x05, 0, 0, 0x38])), (0x38, False))
+
+    def test_receiver_5008_is_wireless(self):
+        self.assertIn(0x5008, core.WIRELESS_PIDS)
+        self.assertNotIn(0x5008, core.WIRED_PIDS)
+
 
 class ClockFrame(unittest.TestCase):
     WHEN = time.strptime("2026-11-10 18:30:00", "%Y-%m-%d %H:%M:%S")

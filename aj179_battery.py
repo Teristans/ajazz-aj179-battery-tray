@@ -48,8 +48,9 @@ CLOCK_MARKER = 0xD7
 # 同一控制集合上的读写必须串行，避免电量和时钟两路命令交错
 _IO_LOCK = threading.Lock()
 
-WIRELESS_PIDS = {0x5007, 0x4027, 0x5C2F}
-WIRED_PIDS = {0x4026, 0x4006, 0x5008}
+# 3151:5008 是接收器公模 ID（和 5007 同属无线形态），不是有线鼠标。
+WIRELESS_PIDS = {0x5007, 0x5008, 0x4027, 0x5C2F}
+WIRED_PIDS = {0x4026, 0x4006}
 
 STATE_WIRELESS = "wireless"
 STATE_CHARGING = "charging"
@@ -109,21 +110,37 @@ def _poll_status_link(handle) -> bool:
         return False
 
 
-def _parse_frame(data: bytes) -> int | None:
-    """解析 0x05 帧，返回电量；帧无效或链路未就绪返回 None。"""
-    if len(data) < 4:
-        return None
-    charge = 3 if data[0] == STATUS_REPORT_ID else 2
+def _parse_status(data: bytes) -> tuple[int | None, bool]:
+    """解析 0x05 状态帧，返回 (电量, 鼠标离线标志)。
+
+    槽位（含 report id 时整体后移 1 字节）：
+      [2] 键盘电量  [3] 鼠标电量  [4] 键盘离线  [5] 鼠标离线
+    鼠标离线时接收器仍可能回报上次电量，必须靠 [5] 区分为休眠，不能当在线读数。
+    """
+    if data and data[0] == STATUS_REPORT_ID:
+        base = 1
+        charge = 3
+    else:
+        base = 0
+        charge = 2
+    if len(data) < charge + 1:
+        return None, False
     # 有效帧：report id 与电量之间必须全 0（重连瞬间会返回脏数据）
-    if any(data[1:charge]):
-        return None
+    if any(data[base:charge]):
+        return None, False
     percent = data[charge]
     if percent == 0 or percent > 100:
-        return None  # 0 = 链路尚未就绪，不能当作 0%
-    return percent
+        return None, False  # 0 = 链路尚未就绪，不能当作 0%
+    offline = bool(data[charge + 2]) if len(data) > charge + 2 else False
+    return percent, offline
 
 
-def _read_once(collection: dict) -> tuple[int, bytes] | None:
+def _parse_frame(data: bytes) -> int | None:
+    """解析 0x05 帧，返回电量；帧无效或链路未就绪返回 None。"""
+    return _parse_status(data)[0]
+
+
+def _read_once(collection: dict) -> tuple[int, bytes, bool] | None:
     with _IO_LOCK:
         handle = hid.device()
         try:
@@ -142,8 +159,8 @@ def _read_once(collection: dict) -> tuple[int, bytes] | None:
             except Exception:
                 pass
 
-    percent = _parse_frame(data)
-    return None if percent is None else (percent, data)
+    percent, offline = _parse_status(data)
+    return None if percent is None else (percent, data, offline)
 
 
 # ---------- 底座 OLED 时钟 ----------
@@ -215,7 +232,15 @@ def read_status(attempts: int = 2) -> Status:
             for _ in range(attempts):
                 result = _read_once(info["vendor"])
                 if result:
-                    percent, raw = result
+                    percent, raw, offline = result
+                    if offline:
+                        # 接收器在线但鼠标休眠：不把旧电量当成实时读数
+                        return Status(
+                            STATE_SLEEPING,
+                            raw=raw,
+                            product=info["product"],
+                            path=_path_str(info["vendor"]["path"]),
+                        )
                     return Status(
                         STATE_WIRELESS,
                         percent=percent,
@@ -233,7 +258,9 @@ def read_status(attempts: int = 2) -> Status:
             if info["vendor"] is not None:
                 result = _read_once(info["vendor"])
                 if result:
-                    percent, raw = result
+                    percent, raw, offline = result
+                    if offline:
+                        percent = None
             return Status(
                 STATE_CHARGING,
                 percent=percent,

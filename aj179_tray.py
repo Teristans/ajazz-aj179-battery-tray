@@ -15,21 +15,25 @@ import os
 import sys
 import threading
 import time
+import traceback
 import winreg
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
 import aj179_battery as core
+import alerts
 import usage
 
 APP_NAME = "AJ179 电量"
 REFRESH_SECONDS = 60
 CLOCK_SYNC_SECONDS = 30  # 底座会在几分钟内把时钟重置回 00:00，必须定时重发
+GRACE_SECONDS = 1800  # 休眠后保留上次读数的最长时间（参考 BatteryHub 的 30 分钟）
 SCRIPT = Path(__file__).resolve()
 CONFIG_FILE = SCRIPT.parent / "config.json"
 USAGE_FILE = SCRIPT.parent / "usage.json"
 QUIT_FLAG = SCRIPT.parent / "quit.flag"
+ERROR_LOG = SCRIPT.parent / "error.log"
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_VALUE = "AJ179BatteryTray"
 
@@ -44,6 +48,17 @@ COLOR_MID = (232, 146, 16)
 COLOR_LOW = (218, 48, 48)
 COLOR_CHARGE = (0, 118, 240)
 COLOR_UNKNOWN = (140, 140, 140)
+COLOR_DIM = (140, 140, 140)
+
+
+def log_error(context: str) -> None:
+    """pythonw 没有控制台，把未预期异常落到同目录 error.log 方便排查。"""
+    try:
+        with open(ERROR_LOG, "a", encoding="utf-8") as fh:
+            fh.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {context}\n")
+            traceback.print_exc(file=fh)
+    except OSError:
+        pass
 
 
 def _font(candidates: list[str], size: int) -> ImageFont.FreeTypeFont:
@@ -88,12 +103,15 @@ def _level_color(percent: int) -> tuple[int, int, int]:
     return COLOR_OK
 
 
-def make_icon(percent: int | None, charging: bool = False) -> Image.Image:
+def make_icon(percent: int | None, charging: bool = False, dim: bool = False) -> Image.Image:
     size = ICON_SIZE
     img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
 
-    if charging and percent is not None:
+    if dim and percent is not None:
+        # 休眠：保留上次读数但用灰色区分，避免误以为是实时值
+        text, color, fonts = str(percent), COLOR_DIM, DIGIT_FONTS
+    elif charging and percent is not None:
         text, color, fonts = str(percent), COLOR_CHARGE, DIGIT_FONTS
     elif charging:
         text, color, fonts = "充", COLOR_CHARGE, CJK_FONTS
@@ -160,7 +178,7 @@ def _startup_command() -> str:
 
 
 def load_config() -> dict:
-    defaults = {"clock_sync": True}
+    defaults = {"clock_sync": True, "low_threshold": alerts.DEFAULT_THRESHOLD}
     try:
         with open(CONFIG_FILE, "r", encoding="utf-8") as fh:
             data = json.load(fh)
@@ -168,6 +186,7 @@ def load_config() -> dict:
             defaults.update(data)
     except (OSError, ValueError):
         pass
+    defaults["low_threshold"] = alerts.normalize_threshold(defaults.get("low_threshold"))
     return defaults
 
 
@@ -207,10 +226,10 @@ class Tray:
 
         self.current: core.Status | None = None
         self.last: core.Status | None = None
-        self._low_notified = False
         self._stop = threading.Event()
 
         self.config = load_config()
+        self.alert_policy = alerts.AlertPolicy(threshold=self.config["low_threshold"])
         self.tracker = usage.Tracker(USAGE_FILE)
         self._clock_ok = False
         self._clock_at: float | None = None
@@ -246,6 +265,12 @@ class Tray:
     # ---------- 数据 ----------
 
     def refresh(self, icon=None, item=None) -> None:
+        try:
+            self._refresh()
+        except Exception:
+            log_error("refresh")
+
+    def _refresh(self) -> None:
         status = core.read_status()
         previous_state = self.current.state if self.current else None
         self.current = status
@@ -257,20 +282,27 @@ class Tray:
         if status.state == core.STATE_WIRELESS and previous_state not in (None, core.STATE_WIRELESS):
             threading.Thread(target=self._sync_clock, daemon=True).start()
 
-        if status.percent is not None:
+        # 只把“无线在线”的读数记作上次有效读数，供休眠灰显使用
+        if status.state == core.STATE_WIRELESS and status.percent is not None:
             self.last = status
-            if status.percent <= 20 and not self._low_notified:
-                self._low_notified = True
-                try:
-                    self.icon.notify(f"鼠标电量仅剩 {status.percent}%，该充电了", APP_NAME)
-                except Exception:
-                    pass
-            elif status.percent > 20:
-                self._low_notified = False
+
+        # 低电 / 满电提醒：滞回逻辑在 alerts.py 中，这里只负责展示
+        fresh = status.state in (core.STATE_WIRELESS, core.STATE_CHARGING)
+        alert = self.alert_policy.on_sample(
+            status.state, status.percent, charging=status.charging, fresh=fresh
+        )
+        if alert is not None:
+            title, body = alerts.notify_text(alert)
+            try:
+                self.icon.notify(body, title)
+            except Exception:
+                pass
 
         self._apply(status)
 
     def _apply(self, status: core.Status) -> None:
+        icon_percent = status.percent
+        icon_dim = False
         if status.state == core.STATE_WIRELESS:
             tooltip = (
                 f"{APP_NAME}\n电量 {status.percent}%"
@@ -284,16 +316,23 @@ class Tray:
                 tooltip = f"{APP_NAME}\n充电中（已接入 USB）"
         elif status.state == core.STATE_SLEEPING:
             tooltip = f"{APP_NAME}\n鼠标休眠中"
-            if self.last and self.last.percent is not None:
-                tooltip += f"\n上次读数 {self.last.percent}%"
+            recent = (
+                self.last is not None
+                and self.last.percent is not None
+                and 0 <= time.time() - self.last.timestamp <= GRACE_SECONDS
+            )
+            if recent:
+                icon_percent = self.last.percent
+                icon_dim = True
+                tooltip += f"\n上次读数 {self.last.percent}%（{self.last.updated_at}）"
         else:
             tooltip = f"{APP_NAME}\n未检测到鼠标"
 
         try:
-            self.icon.icon = make_icon(status.percent, status.charging)
+            self.icon.icon = make_icon(icon_percent, status.charging, dim=icon_dim)
             self.icon.title = tooltip[:127]
         except Exception:
-            pass
+            log_error("apply")
 
     # ---------- 菜单 ----------
 
@@ -364,7 +403,10 @@ class Tray:
         if self._stop.wait(3):
             return
         while True:
-            self._sync_clock()
+            try:
+                self._sync_clock()
+            except Exception:
+                log_error("clock")
             if self._stop.wait(CLOCK_SYNC_SECONDS):
                 return
 
@@ -447,4 +489,8 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except Exception:
+        log_error("main")
+        sys.exit(1)
