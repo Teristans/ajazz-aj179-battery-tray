@@ -24,8 +24,8 @@ import hid
 
 # 已知同族：VID -> 方案说明
 KNOWN_VIDS = {
-    0x3151: "SONiX 方案，本项目直接支持（AJ179 / AJ159 APEX 2.4G）",
-    0x7768: "NearLink 星闪方案（AJ159 NL / NLP），协议不同，需适配",
+    0x3151: "SONiX 方案，本项目直接支持（AJ179 APEX，含底座时钟）",
+    0x7768: "NearLink 星闪方案，本项目直接支持（AJ159 星闪版，无底座时钟）",
     0x248A: "AJAZZ 2.4G 接收器，未适配",
     0x249A: "AJAZZ 2.4G 接收器别名，未适配",
     0x25A7: "常见国产 2.4G 方案，未适配",
@@ -147,10 +147,12 @@ def main() -> int:
     vids = {d["vid"] for d in devices}
     vendor = [d for d in devices if d["usage_page"] >= 0xFF00]
 
-    if SUPPORTED_VID in vids:
-        verdict = "检测到 0x3151 设备：本项目应当可用，跑 python aj179_tray.py --once 验证读数"
+    if SUPPORTED_VID in vids and NEARLINK_VID in vids:
+        verdict = "同时检测到 0x3151 与 0x7768 设备：两套协议均已支持，跑 python aj179_tray.py --once 验证读数"
+    elif SUPPORTED_VID in vids:
+        verdict = "检测到 0x3151 设备（AJ179）：本项目应当可用，跑 python aj179_tray.py --once 验证读数"
     elif NEARLINK_VID in vids:
-        verdict = "检测到 0x7768 星闪设备：当前版本不支持（协议不同），需新增适配层"
+        verdict = "检测到 0x7768 星闪设备（AJ159）：本项目应当可用，跑 python aj179_tray.py --once 验证读数"
     elif not devices:
         verdict = "未枚举到任何 HID 设备"
     else:
@@ -226,9 +228,10 @@ def main() -> int:
             print(f"    x{p['count']:<4} {p['hex']}")
 
     print(
-        "\n判据备忘：本项目认 VID 0x3151 + usage_page 0xFFFF/usage 0x02，电量在 0x05 帧 byte3。"
-        "\n星闪版（AJ159 NL，VID 0x7768）走 usage 0xFFB1/0xFFB2/0xFFB3 + report id 6，"
-        "\n电量由设备主动推送：06 fa 03 00 00 03 64 01（tag 0x03 后为百分比，再后为充电标志）。"
+        "\n判据备忘：AJ179（0x3151）认 usage_page 0xFFFF/usage 0x02，电量在 0x05 帧 byte3，"
+        "\nbyte4/byte5 是键盘/鼠标离线标志。"
+        "\nAJ159 星闪版（0x7768）认 usage 0xFFB2:0x0001 + report id 6，"
+        "\n写 06 05 01 00 00 00 查询信息块，值 byte7 为电量；切勿发送 class 0x12/0x31。"
     )
     return 0
 

@@ -33,6 +33,205 @@ from dataclasses import dataclass, field
 
 import hid
 
+# ===========================================================================
+# 星闪 / NearLink 方案（AJ159 星闪版等，VID 0x7768）
+#
+# 移植自本项目作者已有的 ajazz-aj159-nealink-battery 仓库（真机实测）。
+# 与 Sonix 方案相反：没有 feature report，只能走 input/output report
+# （report id 0x06，64 字节），集合 usage_page=0xFFB2、usage=0x0001。
+#
+#   查询：写 06 05 01 00 00 00（class 0x05 = 鼠标信息块，只读）
+#   回复：06 05 24 00 00 01 | <35 字节值>
+#         值[1..2] = 产品 PID（全 0 表示鼠标休眠，块为空）
+#         值[7]    = 电量百分比
+#   休眠：接收器改推 06 FA 02 00 00 01 00（链路通知），比等超时快
+#   推送：06 FA 03 00 00 03 [电量] [充电标志]
+#
+# 安全提醒：星闪协议里的 class 0x12 / 0x31 会清除设备里的按键映射，
+# 本模块只发送 class 0x05 这一条只读查询帧，绝不触碰其它 class。
+# 充电判定：插线后鼠标本体会作为独立 USB 设备枚举（7768:6D25 等），
+# “本体在线”即已接入 USB；接收器转发的充电标志恒为 1，不可信，不使用。
+# ===========================================================================
+
+NL_VID = 0x7768
+NL_RECEIVER_PID = 0x6425  # 1K Nano NearLink 接收器
+NL_BODY_PIDS = {0x6D25}  # AJ159 NL P 本体（插线时枚举），其它型号未逐一收录
+NL_USAGE_PAGE = 0xFFB2
+NL_USAGE = 0x0001
+NL_REPORT_ID = 0x06
+NL_REPORT_LEN = 64
+NL_INFO_CLASS = 0x05  # 鼠标信息块（只读）
+NL_NOTIFY_CLASS = 0xFA  # 设备主动推送：tag/value
+NL_TAG_LINK = 0x01
+NL_TAG_BATTERY = 0x03
+NL_INFO_PERCENT = 7
+NL_REPLY_TIMEOUT = 1.0
+
+_NL_LOCK = threading.Lock()
+
+
+def _nl_nodes() -> dict[int, dict]:
+    """当前在线的星闪设备：{PID: 集合}，只保留带 0xFFB2 厂商集合的设备。"""
+    nodes: dict[int, dict] = {}
+    for d in hid.enumerate(NL_VID, 0):
+        if d.get("usage_page") != NL_USAGE_PAGE:
+            continue
+        nodes.setdefault(d["product_id"], d)
+    return nodes
+
+
+def _nl_build(cls: int, type_: int = 0x00, value: bytes = b"") -> bytes:
+    body = bytes([NL_REPORT_ID, cls, len(value) + 1, 0x00, 0x00, type_]) + value
+    return body.ljust(NL_REPORT_LEN, b"\x00")
+
+
+def _nl_drain(dev) -> None:
+    """丢掉残留帧，否则会读到上一次查询的旧答案。"""
+    for _ in range(64):
+        if not dev.read(NL_REPORT_LEN):
+            return
+
+
+def _nl_frame_value(frame: bytes) -> bytes:
+    """取帧载荷：len 含 type 字节，所以载荷长度 = len - 1。"""
+    length = frame[2]
+    return frame[6 : 6 + length - 1] if length > 1 else b""
+
+
+def _nl_probe(node: dict) -> dict:
+    """发一次 class 0x05 查询，收集应答。"""
+    result: dict = {"info": None, "link": None, "battery": None, "charge": None}
+
+    with _NL_LOCK:
+        dev = hid.device()
+        try:
+            dev.open_path(node["path"])
+        except OSError:
+            return result
+        try:
+            dev.set_nonblocking(1)
+            _nl_drain(dev)
+            dev.write(_nl_build(NL_INFO_CLASS))
+            end = time.monotonic() + NL_REPLY_TIMEOUT
+            while time.monotonic() < end:
+                data = dev.read(NL_REPORT_LEN)
+                if not data or len(data) < 6 or data[0] != NL_REPORT_ID:
+                    time.sleep(0.004)
+                    continue
+                frame = bytes(data)
+                cls = frame[1]
+                if cls == NL_INFO_CLASS:
+                    result["info"] = _nl_frame_value(frame)
+                    break
+                if cls == NL_NOTIFY_CLASS:
+                    tag = frame[5]
+                    value = _nl_frame_value(frame)
+                    if tag == NL_TAG_BATTERY and value:
+                        result["battery"] = value[0]
+                        if len(value) > 1:
+                            result["charge"] = value[1]
+                    elif tag == NL_TAG_LINK and value:
+                        result["link"] = value[0]
+                        if value[0] == 0:  # 鼠标未连接，不用再等
+                            break
+        except OSError:
+            return result
+        finally:
+            try:
+                dev.close()
+            except Exception:
+                pass
+    return result
+
+
+def _nl_parse_percent(value: bytes | None) -> int | None:
+    """信息块的 byte7 是电量；休眠时设备回一个空块（PID 两字节为 0）。"""
+    if not value or len(value) < NL_INFO_PERCENT + 1:
+        return None
+    if value[1:3] == b"\x00\x00":
+        return None
+    percent = value[NL_INFO_PERCENT]
+    if percent > 100:
+        return None
+    return percent
+
+
+def _nl_measure(node: dict, attempts: int) -> dict:
+    """取一次读数：优先信息块，退回推送帧。"""
+    probe: dict = {}
+    for i in range(attempts):
+        probe = _nl_probe(node)
+        percent = _nl_parse_percent(probe["info"])
+        if percent is not None:
+            probe["percent"] = percent
+            return probe
+        if probe["battery"] is not None and probe["battery"] <= 100:
+            probe["percent"] = probe["battery"]
+            return probe
+        if probe["link"] == 0:  # 已明确未连接，重试没意义
+            break
+        if i + 1 < attempts:
+            time.sleep(0.15)
+    probe.setdefault("percent", None)
+    return probe
+
+
+def _nl_is_body(node: dict) -> bool:
+    """是「鼠标本体」而不是「接收器」。"""
+    pid = node["product_id"]
+    if pid in NL_BODY_PIDS:
+        return True
+    if pid == NL_RECEIVER_PID:
+        return False
+    return "nearlink" not in (node.get("product_string") or "").lower()
+
+
+def _read_nearlink(attempts: int = 2) -> Status | None:
+    """返回 None 表示这台机器上没有星闪设备（交给另一套协议）。"""
+    nodes = _nl_nodes()
+    if not nodes:
+        return None
+
+    bodies = [n for n in nodes.values() if _nl_is_body(n)]
+    receiver = next((n for n in nodes.values() if not _nl_is_body(n)), None)
+
+    # 本体在线 = 插了 USB 线 = 充电中，优先报本体
+    for node in bodies:
+        probe = _nl_measure(node, attempts)
+        return Status(
+            STATE_CHARGING,
+            percent=probe.get("percent"),
+            raw=probe.get("info"),
+            product=node.get("product_string"),
+            path=_path_str(node["path"]),
+            protocol=PROTO_NEARLINK,
+        )
+
+    if receiver is None:
+        return Status(STATE_SLEEPING, protocol=PROTO_NEARLINK)
+
+    probe = _nl_measure(receiver, attempts)
+    if probe.get("percent") is None:
+        return Status(
+            STATE_SLEEPING,
+            raw=probe.get("info"),
+            product=receiver.get("product_string"),
+            protocol=PROTO_NEARLINK,
+        )
+    return Status(
+        STATE_WIRELESS,
+        percent=probe["percent"],
+        raw=probe.get("info"),
+        product=receiver.get("product_string"),
+        path=_path_str(receiver["path"]),
+        protocol=PROTO_NEARLINK,
+    )
+
+
+# ===========================================================================
+# Sonix 方案（AJ179 APEX 等，VID 0x3151，feature report）
+# ===========================================================================
+
 VENDOR_ID = 0x3151
 VENDOR_USAGE_PAGE = 0xFFFF
 VENDOR_USAGE = 0x02
@@ -57,6 +256,9 @@ STATE_CHARGING = "charging"
 STATE_SLEEPING = "sleeping"
 STATE_ABSENT = "absent"
 
+PROTO_NEARLINK = "nearlink"
+PROTO_SONIX = "sonix"
+
 
 @dataclass
 class Status:
@@ -66,6 +268,7 @@ class Status:
     product: str | None = None
     path: str | None = None
     timestamp: float = field(default_factory=time.time)
+    protocol: str = ""
 
     @property
     def charging(self) -> bool:
@@ -219,7 +422,7 @@ def set_dock_clock(when: time.struct_time | None = None) -> bool:
                 pass
 
 
-def read_status(attempts: int = 2) -> Status:
+def _read_sonix(attempts: int = 2) -> Status:
     devices = _group_devices()
     if not devices:
         return Status(STATE_ABSENT)
@@ -240,6 +443,7 @@ def read_status(attempts: int = 2) -> Status:
                             raw=raw,
                             product=info["product"],
                             path=_path_str(info["vendor"]["path"]),
+                            protocol=PROTO_SONIX,
                         )
                     return Status(
                         STATE_WIRELESS,
@@ -247,9 +451,10 @@ def read_status(attempts: int = 2) -> Status:
                         raw=raw,
                         product=info["product"],
                         path=_path_str(info["vendor"]["path"]),
+                        protocol=PROTO_SONIX,
                     )
                 time.sleep(0.1)
-            return Status(STATE_SLEEPING, product=info["product"])
+            return Status(STATE_SLEEPING, product=info["product"], protocol=PROTO_SONIX)
 
     # 2) 有线 / 插线充电：优先读电量，读不到就只报充电状态
     for pid, info in devices.items():
@@ -266,17 +471,45 @@ def read_status(attempts: int = 2) -> Status:
                 percent=percent,
                 raw=raw,
                 product=info["product"],
+                protocol=PROTO_SONIX,
             )
 
     # 3) 设备在但读不到
     for info in devices.values():
         if info["vendor"] is not None:
-            return Status(STATE_SLEEPING, product=info["product"])
-    return Status(STATE_SLEEPING)
+            return Status(STATE_SLEEPING, product=info["product"], protocol=PROTO_SONIX)
+    return Status(STATE_SLEEPING, protocol=PROTO_SONIX)
+
+
+# ===========================================================================
+# 统一入口：自动识别星闪 / Sonix 两套协议
+# ===========================================================================
+
+
+def dock_clock_available() -> bool:
+    """底层是否是带 OLED 底座的 Sonix 接收器（星闪接收器没有这个功能）。"""
+    return _find_dock_collection() is not None
+
+
+def active_protocol() -> str:
+    """当前接的是哪套协议：'nearlink' / 'sonix' / ''（都没有）。"""
+    if _nl_nodes():
+        return PROTO_NEARLINK
+    if _group_devices():
+        return PROTO_SONIX
+    return ""
+
+
+def read_status(attempts: int = 2) -> Status:
+    nearlink = _read_nearlink(attempts)
+    if nearlink is not None:
+        return nearlink
+    return _read_sonix(attempts)
 
 
 if __name__ == "__main__":
     status = read_status()
+    print(f"协议: {active_protocol() or '未检测到'}")
     print(f"状态: {status.state}")
     if status.percent is not None:
         print(f"电量: {status.percent}%")

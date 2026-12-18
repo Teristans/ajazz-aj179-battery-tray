@@ -208,6 +208,14 @@ class Tracker:
     def menu_text(self) -> str:
         return f"自上次充电：{self.text()}"
 
+    def charge_end_label(self) -> str:
+        """卡片上「上次充电完成」一栏的短文案。"""
+        if self.charge_end is not None and self.charge_end_exact:
+            return _stamp(self.charge_end)
+        if self.charge_end is not None:
+            return f"约 {_stamp(self.charge_end)}（推断）"
+        return "未观察到"
+
     def detail_text(self) -> str:
         if not self.has_data:
             return "自上次充电：尚未记录（从本次运行开始计时）"

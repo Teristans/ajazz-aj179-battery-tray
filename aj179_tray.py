@@ -1,10 +1,12 @@
-"""AJ179 APEX 电量托盘 — Windows 系统托盘电量显示 + 充电底座 OLED 时钟对时。
+"""AJAZZ 鼠标电量托盘 — 同时支持 AJ179 APEX 与 AJ159 星闪版。
+
+  AJ179 APEX（3151 Sonix）：托盘数字电量 + 充电底座 OLED 时钟对时
+  AJ159 星闪版（7768 NearLink）：托盘数字电量（无底座时钟项）
+  程序自动识别当前连接的鼠标，两台机器装同一份即可。
 
 用法：
     pythonw aj179_tray.py        # 托盘常驻（无控制台窗口）
     python  aj179_tray.py --once # 打印一次 JSON（供脚本或排查用）
-
-除厂商的状态轮询与时钟帧外不写设备，不改 DPI / 灯光 / 配对，不联网。
 """
 
 from __future__ import annotations
@@ -19,16 +21,16 @@ import traceback
 import winreg
 from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageFont
-
 import aj179_battery as core
 import alerts
 import usage
 
-APP_NAME = "AJ179 电量"
+APP_NAME = "AJAZZ 电量"
 REFRESH_SECONDS = 60
+SLEEPING_RETRY_SECONDS = 15  # 休眠/读不到时缩短间隔，醒来能快点显示
 CLOCK_SYNC_SECONDS = 30  # 底座会在几分钟内把时钟重置回 00:00，必须定时重发
-GRACE_SECONDS = 1800  # 休眠后保留上次读数的最长时间（参考 BatteryHub 的 30 分钟）
+GRACE_SECONDS = 1800  # 休眠后保留上次读数的最长时间
+STARTUP_RETRY_DELAYS = (3, 7, 15)  # 开机自启时接收器/链路可能还没就绪
 SCRIPT = Path(__file__).resolve()
 CONFIG_FILE = SCRIPT.parent / "config.json"
 USAGE_FILE = SCRIPT.parent / "usage.json"
@@ -37,18 +39,26 @@ ERROR_LOG = SCRIPT.parent / "error.log"
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_VALUE = "AJ179BatteryTray"
 
-ICON_SIZE = 32
-ICON_MARGIN = 1  # 留 1px 防边缘抗锯齿被裁
+MUTEX_NAME = "Local\\AJ179BatteryTray"
+QUIT_EVENT_NAME = "Local\\AJ179BatteryTrayQuit"
 
-DIGIT_FONTS = [r"C:\Windows\Fonts\arialbd.ttf", r"C:\Windows\Fonts\seguisb.ttf"]
-CJK_FONTS = [r"C:\Windows\Fonts\msyhbd.ttc", r"C:\Windows\Fonts\msyh.ttc"]
+_kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+_kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+_kernel32.CreateMutexW.restype = ctypes.c_void_p
+_kernel32.CreateEventW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_wchar_p]
+_kernel32.CreateEventW.restype = ctypes.c_void_p
+_kernel32.OpenEventW.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_wchar_p]
+_kernel32.OpenEventW.restype = ctypes.c_void_p
+_kernel32.OpenMutexW.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_wchar_p]
+_kernel32.OpenMutexW.restype = ctypes.c_void_p
+_kernel32.SetEvent.argtypes = [ctypes.c_void_p]
+_kernel32.SetEvent.restype = ctypes.c_int
+_kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+_kernel32.WaitForSingleObject.restype = ctypes.c_uint32
+_kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+_kernel32.CloseHandle.restype = ctypes.c_int
 
-COLOR_OK = (36, 168, 84)
-COLOR_MID = (232, 146, 16)
-COLOR_LOW = (218, 48, 48)
-COLOR_CHARGE = (0, 118, 240)
-COLOR_UNKNOWN = (140, 140, 140)
-COLOR_DIM = (140, 140, 140)
+_MUTEX_HANDLE = None
 
 
 def log_error(context: str) -> None:
@@ -61,74 +71,68 @@ def log_error(context: str) -> None:
         pass
 
 
-def _font(candidates: list[str], size: int) -> ImageFont.FreeTypeFont:
-    for path in candidates:
-        if os.path.exists(path):
+# ---------- 配置 ----------
+
+
+def load_config() -> dict:
+    defaults = {"clock_sync": True, "low_threshold": alerts.DEFAULT_THRESHOLD}
+    try:
+        with open(CONFIG_FILE, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict):
+            defaults.update(data)
+    except (OSError, ValueError):
+        pass
+    defaults["low_threshold"] = alerts.normalize_threshold(defaults.get("low_threshold"))
+    return defaults
+
+
+def save_config(config: dict) -> None:
+    try:
+        with open(CONFIG_FILE, "w", encoding="utf-8") as fh:
+            json.dump(config, fh, ensure_ascii=False, indent=2)
+    except OSError:
+        pass
+
+
+# ---------- 开机自启 ----------
+
+
+def _startup_command() -> str:
+    pythonw = Path(sys.executable).with_name("pythonw.exe")
+    exe = pythonw if pythonw.exists() else Path(sys.executable)
+    return f'"{exe}" "{SCRIPT}"'
+
+
+def startup_enabled() -> bool:
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as key:
+            value, _ = winreg.QueryValueEx(key, RUN_VALUE)
+        return bool(value)
+    except OSError:
+        return False
+
+
+def set_startup(enabled: bool) -> None:
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
+        if enabled:
+            winreg.SetValueEx(key, RUN_VALUE, 0, winreg.REG_SZ, _startup_command())
+        else:
             try:
-                return ImageFont.truetype(path, size)
-            except OSError:
-                continue
-    return ImageFont.load_default()
+                winreg.DeleteValue(key, RUN_VALUE)
+            except FileNotFoundError:
+                pass
 
 
-def _fit_font(
-    draw: ImageDraw.ImageDraw,
-    text: str,
-    candidates: list[str],
-    start: int = 34,
-    minimum: int = 8,
-) -> ImageFont.FreeTypeFont:
-    """挑一个能把 text 完整塞进画布的最大字号。
-
-    以前字号是写死的 20，两位数在 32px 画布上只占约 22px 宽，Windows 再缩到
-    16px 显示就更容易糊；三位数（100%）还会溢出。按实测尺寸选字号可以同时
-    解决“太小”和“溢出”两个问题。
-    """
-    box = ICON_SIZE - 2 * ICON_MARGIN
-    fallback = _font(candidates, minimum)
-    for size in range(start, minimum - 1, -1):
-        font = _font(candidates, size)
-        left, top, right, bottom = draw.textbbox((0, 0), text, font=font)
-        if right - left <= box and bottom - top <= box:
-            return font
-        fallback = font
-    return fallback
+# ---------- 详情文案（诊断弹窗） ----------
 
 
-def _level_color(percent: int) -> tuple[int, int, int]:
-    if percent <= 20:
-        return COLOR_LOW
-    if percent <= 50:
-        return COLOR_MID
-    return COLOR_OK
-
-
-def make_icon(percent: int | None, charging: bool = False, dim: bool = False) -> Image.Image:
-    size = ICON_SIZE
-    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(img)
-
-    if dim and percent is not None:
-        # 休眠：保留上次读数但用灰色区分，避免误以为是实时值
-        text, color, fonts = str(percent), COLOR_DIM, DIGIT_FONTS
-    elif charging and percent is not None:
-        text, color, fonts = str(percent), COLOR_CHARGE, DIGIT_FONTS
-    elif charging:
-        text, color, fonts = "充", COLOR_CHARGE, CJK_FONTS
-    elif percent is None:
-        text, color, fonts = "--", COLOR_UNKNOWN, DIGIT_FONTS
-    else:
-        text, color, fonts = str(percent), _level_color(percent), DIGIT_FONTS
-
-    font = _fit_font(draw, text, fonts)
-    left, top, right, bottom = draw.textbbox((0, 0), text, font=font)
-    draw.text(
-        ((size - (right - left)) / 2 - left, (size - (bottom - top)) / 2 - top),
-        text,
-        font=font,
-        fill=color,
-    )
-    return img
+def _protocol_label(protocol: str) -> str:
+    if protocol == core.PROTO_NEARLINK:
+        return "NearLink 星闪"
+    if protocol == core.PROTO_SONIX:
+        return "Sonix 2.4G"
+    return "未检测到"
 
 
 def _detail_text(
@@ -153,6 +157,8 @@ def _detail_text(
     lines = [head]
     if status.product:
         lines.append(f"设备：{status.product}")
+    if status.protocol:
+        lines.append(f"协议：{_protocol_label(status.protocol)}")
     lines.append(f"更新时间：{status.updated_at}")
     if usage_line:
         lines.append(usage_line)
@@ -171,62 +177,22 @@ def show_message(title: str, text: str) -> None:
     ctypes.windll.user32.MessageBoxW(None, text, title, 0x40)
 
 
-def _startup_command() -> str:
-    pythonw = Path(sys.executable).with_name("pythonw.exe")
-    exe = pythonw if pythonw.exists() else Path(sys.executable)
-    return f'"{exe}" "{SCRIPT}"'
-
-
-def load_config() -> dict:
-    defaults = {"clock_sync": True, "low_threshold": alerts.DEFAULT_THRESHOLD}
-    try:
-        with open(CONFIG_FILE, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
-        if isinstance(data, dict):
-            defaults.update(data)
-    except (OSError, ValueError):
-        pass
-    defaults["low_threshold"] = alerts.normalize_threshold(defaults.get("low_threshold"))
-    return defaults
-
-
-def save_config(config: dict) -> None:
-    try:
-        with open(CONFIG_FILE, "w", encoding="utf-8") as fh:
-            json.dump(config, fh, ensure_ascii=False, indent=2)
-    except OSError:
-        pass
-
-
-def startup_enabled() -> bool:
-    try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as key:
-            value, _ = winreg.QueryValueEx(key, RUN_VALUE)
-        return bool(value)
-    except OSError:
-        return False
-
-
-def set_startup(enabled: bool) -> None:
-    with winreg.OpenKey(
-        winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE
-    ) as key:
-        if enabled:
-            winreg.SetValueEx(key, RUN_VALUE, 0, winreg.REG_SZ, _startup_command())
-        else:
-            try:
-                winreg.DeleteValue(key, RUN_VALUE)
-            except FileNotFoundError:
-                pass
-
-
 class Tray:
     def __init__(self) -> None:
         import pystray
 
+        from icon import make_icon
+        from win_host import WinHost
+
+        self._pystray = pystray
+        self._make_icon = make_icon
         self.current: core.Status | None = None
         self.last: core.Status | None = None
         self._stop = threading.Event()
+        self._wake = threading.Event()
+        self._refresh_lock = threading.RLock()
+        self._event_lock = threading.Lock()
+        self._event_gen = 0
 
         self.config = load_config()
         self.alert_policy = alerts.AlertPolicy(threshold=self.config["low_threshold"])
@@ -234,17 +200,21 @@ class Tray:
         self._clock_ok = False
         self._clock_at: float | None = None
 
-        self.icon = pystray.Icon(
-            "aj179_battery",
-            make_icon(None),
-            APP_NAME,
-            menu=pystray.Menu(
-                pystray.MenuItem("立即刷新", self.refresh, default=True),
-                pystray.MenuItem(
-                    lambda item: self.tracker.menu_text(), None, enabled=False
-                ),
-                pystray.MenuItem("电量详情", self.show_detail),
-                pystray.Menu.SEPARATOR,
+        self.protocol = core.active_protocol()
+        self.clock_supported = core.dock_clock_available()
+
+        # 原生窗口线程：卡片显示 + USB 插拔 / 电源唤醒事件
+        self.host = WinHost(on_device_change=self._on_device_change, on_resume=self._on_resume)
+
+        menu_items = [
+            pystray.MenuItem("打开电量卡片", self.show_card, default=True),
+            pystray.MenuItem(lambda item: self.tracker.menu_text(), None, enabled=False),
+            pystray.MenuItem("立即刷新", self.refresh),
+            pystray.MenuItem("低电提醒", self._alert_menu()),
+            pystray.Menu.SEPARATOR,
+        ]
+        if self.clock_supported:
+            menu_items += [
                 pystray.MenuItem(
                     "底座显示时间",
                     self.toggle_clock,
@@ -252,34 +222,71 @@ class Tray:
                 ),
                 pystray.MenuItem("立即同步时钟", self.sync_clock_now),
                 pystray.Menu.SEPARATOR,
-                pystray.MenuItem(
-                    "开机自动启动",
-                    self.toggle_startup,
-                    checked=lambda item: startup_enabled(),
-                ),
-                pystray.Menu.SEPARATOR,
-                pystray.MenuItem("退出", self.quit),
+            ]
+        menu_items += [
+            pystray.MenuItem("诊断信息", self.show_detail),
+            pystray.MenuItem(
+                "开机自动启动",
+                self.toggle_startup,
+                checked=lambda item: startup_enabled(),
             ),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem("退出", self.quit),
+        ]
+
+        self.icon = pystray.Icon(
+            "ajazz_battery",
+            make_icon(None),
+            APP_NAME,
+            menu=pystray.Menu(*menu_items),
         )
+
+    def _alert_menu(self):
+        pystray = self._pystray
+
+        def make_action(v):
+            def action(icon, item):
+                self.set_threshold(v)
+
+            return action
+
+        def make_checked(v):
+            def checked(item):
+                return int(self.config.get("low_threshold", 20)) == v
+
+            return checked
+
+        items = []
+        for value, label in ((15, "15%"), (20, "20%"), (25, "25%"), (30, "30%"), (alerts.DISABLED, "关闭")):
+            items.append(pystray.MenuItem(label, make_action(value), checked=make_checked(value)))
+        return pystray.Menu(*items)
 
     # ---------- 数据 ----------
 
     def refresh(self, icon=None, item=None) -> None:
         try:
-            self._refresh()
+            with self._refresh_lock:
+                self._refresh_locked()
         except Exception:
             log_error("refresh")
 
-    def _refresh(self) -> None:
+    def _refresh_locked(self) -> None:
         status = core.read_status()
         previous_state = self.current.state if self.current else None
         self.current = status
+        if status.protocol:
+            self.protocol = status.protocol
 
         # 累计使用时长：只统计无线在线时段，充电 / 休眠 / 掉线都不计
         self.tracker.on_sample(status.state, status.percent)
 
         # 接收器刚回到在线（例如拔掉充电线）时立刻补一次对时，不等 30 秒定时器
-        if status.state == core.STATE_WIRELESS and previous_state not in (None, core.STATE_WIRELESS):
+        if (
+            self.clock_supported
+            and self.config.get("clock_sync")
+            and status.state == core.STATE_WIRELESS
+            and previous_state not in (None, core.STATE_WIRELESS)
+        ):
             threading.Thread(target=self._sync_clock, daemon=True).start()
 
         # 只把“无线在线”的读数记作上次有效读数，供休眠灰显使用
@@ -299,6 +306,17 @@ class Tray:
                 pass
 
         self._apply(status)
+        if self.host.is_visible():
+            self.host.update_card(self._build_card_data())
+
+    def _recent_last(self) -> core.Status | None:
+        if (
+            self.last is not None
+            and self.last.percent is not None
+            and 0 <= time.time() - self.last.timestamp <= GRACE_SECONDS
+        ):
+            return self.last
+        return None
 
     def _apply(self, status: core.Status) -> None:
         icon_percent = status.percent
@@ -316,36 +334,94 @@ class Tray:
                 tooltip = f"{APP_NAME}\n充电中（已接入 USB）"
         elif status.state == core.STATE_SLEEPING:
             tooltip = f"{APP_NAME}\n鼠标休眠中"
-            recent = (
-                self.last is not None
-                and self.last.percent is not None
-                and 0 <= time.time() - self.last.timestamp <= GRACE_SECONDS
-            )
-            if recent:
-                icon_percent = self.last.percent
+            last = self._recent_last()
+            if last is not None:
+                icon_percent = last.percent
                 icon_dim = True
-                tooltip += f"\n上次读数 {self.last.percent}%（{self.last.updated_at}）"
+                tooltip += f"\n上次读数 {last.percent}%（{last.updated_at}）"
         else:
             tooltip = f"{APP_NAME}\n未检测到鼠标"
 
         try:
-            self.icon.icon = make_icon(icon_percent, status.charging, dim=icon_dim)
+            self.icon.icon = self._make_icon(icon_percent, status.charging, dim=icon_dim)
             self.icon.title = tooltip[:127]
         except Exception:
             log_error("apply")
 
-    # ---------- 菜单 ----------
+    # ---------- 电量卡片 ----------
+
+    def _build_card_data(self):
+        from card import CardData
+
+        status = self.current or core.Status(core.STATE_ABSENT)
+        percent = status.percent
+        dim = False
+        updated_at = status.updated_at if status.state != core.STATE_ABSENT else ""
+        if status.state == core.STATE_SLEEPING:
+            last = self._recent_last()
+            if last is not None:
+                percent = last.percent
+                dim = True
+                updated_at = last.updated_at
+
+        threshold = int(self.config.get("low_threshold", 20))
+        alert_text = "低电提醒已关闭" if threshold == alerts.DISABLED else f"低电提醒 {threshold}%"
+        proto_label = "NearLink 星闪" if self.protocol == core.PROTO_NEARLINK else (
+            "2.4G 接收器" if self.protocol == core.PROTO_SONIX else "—"
+        )
+        return CardData(
+            title=APP_NAME,
+            device=status.product or "未检测到设备",
+            state=status.state,
+            percent=percent,
+            dim=dim,
+            usage_text=self.tracker.text(),
+            charge_end_text=self.tracker.charge_end_label(),
+            clock_text=self._clock_short() if self.clock_supported else "",
+            protocol_text=proto_label,
+            updated_at=updated_at,
+            alert_text=alert_text,
+        )
+
+    def show_card(self, icon=None, item=None) -> None:
+        try:
+            anchor = type(self.host)._cursor()
+            self.host.show_card(self._build_card_data(), anchor)
+        except Exception:
+            log_error("show_card")
 
     def show_detail(self, icon=None, item=None) -> None:
         text = _detail_text(
             self.current or core.Status(core.STATE_ABSENT),
             self.last,
-            self._clock_line(),
+            self._clock_line() if self.clock_supported else None,
             self.tracker.detail_text(),
         )
         threading.Thread(target=show_message, args=(APP_NAME, text), daemon=True).start()
 
+    # ---------- 低电提醒阈值 ----------
+
+    def set_threshold(self, value: int) -> None:
+        value = alerts.normalize_threshold(value)
+        self.config["low_threshold"] = value
+        save_config(self.config)
+        self.alert_policy = alerts.AlertPolicy(threshold=value)
+        try:
+            self.icon.update_menu()
+        except Exception:
+            pass
+        if self.host.is_visible():
+            self.host.update_card(self._build_card_data())
+
     # ---------- 底座时钟 ----------
+
+    def _clock_short(self) -> str:
+        if not self.config.get("clock_sync"):
+            return "已关闭"
+        if self._clock_at is None:
+            return "尚未同步"
+        stamp = time.strftime("%H:%M:%S", time.localtime(self._clock_at))
+        return f"{'已同步' if self._clock_ok else '同步失败'} · {stamp}"
 
     def _clock_line(self) -> str:
         if not self.config.get("clock_sync"):
@@ -359,7 +435,7 @@ class Tray:
         threading.Thread(target=self._sync_clock, daemon=True).start()
 
     def _sync_clock(self) -> None:
-        if not self.config.get("clock_sync"):
+        if not self.clock_supported or not self.config.get("clock_sync"):
             return
         ok = core.set_dock_clock()
         self._clock_ok = ok
@@ -375,6 +451,56 @@ class Tray:
             self.icon.update_menu()
         except Exception:
             pass
+        if self.host.is_visible():
+            self.host.update_card(self._build_card_data())
+
+    # ---------- 系统事件（USB 插拔 / 睡眠唤醒） ----------
+
+    def _schedule_event_refresh(self, delay: float, retries: tuple[float, ...] = ()) -> None:
+        if self._stop.is_set():
+            return
+        with self._event_lock:
+            self._event_gen += 1
+            gen = self._event_gen
+
+        def runner() -> None:
+            if self._stop.wait(delay):
+                return
+            with self._event_lock:
+                if gen != self._event_gen:
+                    return
+            self.refresh()
+            for extra in retries:
+                if self._stop.is_set() or self._has_reading():
+                    return
+                if self._stop.wait(extra):
+                    return
+                with self._event_lock:
+                    if gen != self._event_gen:
+                        return
+                self.refresh()
+
+        threading.Thread(target=runner, name="event-refresh", daemon=True).start()
+
+    def _on_device_change(self) -> None:
+        # USB 插拔/接收器上电可能慢一拍，0.8 秒后刷一次，没读到再补几次
+        self._schedule_event_refresh(0.8, (3.0, 6.0, 12.0))
+
+    def _on_resume(self) -> None:
+        # 睡眠唤醒后句柄可能失效、底座固件也可能重启，稍等再刷新并重新对时
+        self._schedule_event_refresh(2.0, (3.0, 5.0, 10.0, 15.0))
+        if self.clock_supported and self.config.get("clock_sync"):
+            threading.Thread(target=self._resync_clock_after_resume, daemon=True).start()
+
+    def _resync_clock_after_resume(self) -> None:
+        if self._stop.wait(3.0):
+            return
+        try:
+            self._sync_clock()
+        except Exception:
+            log_error("clock")
+
+    # ---------- 其他菜单项 ----------
 
     def toggle_startup(self, icon=None, item=None) -> None:
         try:
@@ -388,21 +514,56 @@ class Tray:
             ).start()
 
     def quit(self, icon=None, item=None) -> None:
+        if self._stop.is_set():
+            return
         self._stop.set()
-        self.tracker.save()  # 把未落盘的累计时长写回
-        self.icon.stop()
+        self._wake.set()
+        try:
+            self.tracker.save()  # 把未落盘的累计时长写回
+        except Exception:
+            log_error("save_usage")
+        try:
+            self.host.shutdown()
+        except Exception:
+            pass
+        try:
+            self.icon.stop()
+        except Exception:
+            pass
 
     # ---------- 生命周期 ----------
 
+    def _has_reading(self) -> bool:
+        s = self.current
+        return s is not None and s.state in (core.STATE_WIRELESS, core.STATE_CHARGING)
+
     def _loop(self) -> None:
-        while not self._stop.wait(REFRESH_SECONDS):
+        while not self._stop.is_set():
+            s = self.current
+            sleeping = s is None or (s.percent is None and not s.charging)
+            delay = SLEEPING_RETRY_SECONDS if sleeping else REFRESH_SECONDS
+            self._wake.wait(delay)
+            if self._stop.is_set():
+                return
+            self._wake.clear()
+            self.refresh()
+
+    def _startup_retries(self) -> None:
+        # 开机自启时接收器可能晚几秒才枚举/回包，3/7/15 秒各补查一次，读到就停
+        for due in STARTUP_RETRY_DELAYS:
+            if self._stop.wait(due):
+                return
+            if self._has_reading():
+                return
             self.refresh()
 
     def _clock_loop(self) -> None:
+        if not self.clock_supported:
+            return
         # 启动后先等 3 秒：固件上电约 2 秒后才接受时钟帧，太早发会被静默丢弃
         if self._stop.wait(3):
             return
-        while True:
+        while not self._stop.is_set():
             try:
                 self._sync_clock()
             except Exception:
@@ -411,59 +572,92 @@ class Tray:
                 return
 
     def _watch_quit(self) -> None:
-        """支持 `--quit` 优雅退出（进程被系统拒绝直接结束时的备用通道）。"""
-        while not self._stop.wait(1):
-            if QUIT_FLAG.exists():
-                try:
-                    QUIT_FLAG.unlink()
-                except OSError:
-                    pass
-                self.quit()
-                return
+        handle = self._quit_event
+        if not handle:
+            return
+        _kernel32.WaitForSingleObject(handle, 0xFFFFFFFF)
+        self.quit()
 
     def run(self) -> None:
+        self._quit_event = _kernel32.CreateEventW(None, True, False, QUIT_EVENT_NAME)
         threading.Thread(target=self.refresh, daemon=True).start()
         threading.Thread(target=self._loop, daemon=True).start()
-        threading.Thread(target=self._clock_loop, daemon=True).start()
-        threading.Thread(target=self._watch_quit, daemon=True).start()
+        threading.Thread(target=self._startup_retries, daemon=True).start()
+        if self.clock_supported:
+            threading.Thread(target=self._clock_loop, daemon=True).start()
+        if self._quit_event:
+            threading.Thread(target=self._watch_quit, daemon=True).start()
         self.icon.run()
 
 
-def single_instance() -> bool:
+# ---------- 单实例与命令行 ----------
+
+
+def acquire_single_instance() -> bool:
     """命名互斥体，保证只有一个托盘实例。"""
-    kernel32 = ctypes.windll.kernel32
-    handle = kernel32.CreateMutexW(None, False, "Local\\AJ179BatteryTray")
+    global _MUTEX_HANDLE
+    ctypes.set_last_error(0)
+    handle = _kernel32.CreateMutexW(None, False, MUTEX_NAME)
     if not handle:
         return True
-    return kernel32.GetLastError() != 183  # ERROR_ALREADY_EXISTS
+    _MUTEX_HANDLE = handle
+    return ctypes.get_last_error() != 183  # ERROR_ALREADY_EXISTS
+
+
+def _mutex_exists() -> bool:
+    handle = _kernel32.OpenMutexW(0x00100000, False, MUTEX_NAME)  # SYNCHRONIZE
+    if not handle:
+        return False
+    _kernel32.CloseHandle(handle)
+    return True
+
+
+def request_quit_cli() -> int:
+    if not _mutex_exists():
+        print("没有运行中的托盘实例")
+        return 1
+    event = _kernel32.OpenEventW(0x0002, False, QUIT_EVENT_NAME)  # EVENT_MODIFY_STATE
+    if event:
+        _kernel32.SetEvent(event)
+        _kernel32.CloseHandle(event)
+    else:
+        # 兼容旧版本（只认 quit.flag）
+        try:
+            QUIT_FLAG.write_text("1", encoding="utf-8")
+        except OSError:
+            pass
+    for _ in range(30):
+        time.sleep(0.1)
+        if not _mutex_exists():
+            QUIT_FLAG.unlink(missing_ok=True)
+            print("已退出")
+            return 0
+    QUIT_FLAG.unlink(missing_ok=True)
+    print("没有响应退出请求（可能版本较旧或进程卡住）")
+    return 1
 
 
 def main() -> int:
     if "--quit" in sys.argv:
-        QUIT_FLAG.write_text("1", encoding="utf-8")
-        # 等运行中的实例自己退出（最多 3 秒）
-        for _ in range(30):
-            time.sleep(0.1)
-            if not QUIT_FLAG.exists():
-                print("已退出")
-                return 0
-        QUIT_FLAG.unlink(missing_ok=True)
-        print("没有响应退出请求（可能没有实例在运行，或版本较旧）")
-        return 1
+        return request_quit_cli()
 
     if "--sync-clock" in sys.argv:
+        if not core.dock_clock_available():
+            print(json.dumps({"clock_synced": False, "reason": "当前设备没有 OLED 底座"}, ensure_ascii=False))
+            return 1
         ok = core.set_dock_clock()
         print(json.dumps({"clock_synced": ok, "at": time.strftime("%Y-%m-%d %H:%M:%S")}, ensure_ascii=False))
         return 0 if ok else 1
 
     if "--once" in sys.argv:
         status = core.read_status()
-        clock_ok = core.set_dock_clock()
+        clock_ok = core.set_dock_clock() if core.dock_clock_available() else None
         track = usage.Tracker(USAGE_FILE)  # 只读，不改变累计状态
         print(
             json.dumps(
                 {
                     "ok": status.state == core.STATE_WIRELESS,
+                    "protocol": status.protocol or core.active_protocol(),
                     "state": status.state,
                     "product": status.product,
                     "percent": status.percent,
@@ -478,7 +672,7 @@ def main() -> int:
         )
         return 0 if status.state != core.STATE_ABSENT else 1
 
-    if not single_instance():
+    if not acquire_single_instance():
         return 0
 
     try:
