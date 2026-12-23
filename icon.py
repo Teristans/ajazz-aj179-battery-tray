@@ -12,6 +12,8 @@ import os
 
 from PIL import Image, ImageDraw, ImageFont
 
+import theme
+
 ICON_SIZE = 128
 SUPERSAMPLE = 4
 
@@ -23,12 +25,12 @@ DIGIT_FONTS = [
 ]
 CJK_FONTS = [r"C:\Windows\Fonts\msyhbd.ttc", r"C:\Windows\Fonts\msyh.ttc"]
 
-COLOR_OK = (36, 168, 84)
-COLOR_MID = (208, 120, 6)  # 比纯橙深一档，浅色任务栏上也能看清
-COLOR_LOW = (218, 48, 48)
-COLOR_CHARGE = (0, 118, 240)
-COLOR_UNKNOWN = (126, 126, 126)
-COLOR_DIM = (140, 140, 140)
+COLOR_OK = theme.ICON_COLORS["ok"]
+COLOR_MID = theme.ICON_COLORS["mid"]  # 比纯橙深一档，浅色任务栏上也能看清
+COLOR_LOW = theme.ICON_COLORS["low"]
+COLOR_CHARGE = theme.ICON_COLORS["charge"]
+COLOR_UNKNOWN = theme.ICON_COLORS["unknown"]
+COLOR_DIM = theme.ICON_COLORS["dim"]
 
 CJK_FILL = 0.82  # 汉字字形更满，略缩小才和数字协调
 UNKNOWN_FILL = 0.62  # “--” 不撑满画布，16px 下才不糊成一块

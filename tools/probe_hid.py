@@ -1,35 +1,37 @@
-"""HID 设备探测工具 — 判断某只 AJAZZ 鼠标能否被本项目支持。
+"""HID 设备探测与只读诊断报告 — 仅针对 AJ179 APEX 与 AJ159 星闪版。
 
-只读，不发送任何写命令。用法：
+只读，不发送任何写入命令（不设置 report、不写时钟、不触发配对）。
+用法：
 
-    python tools/probe_hid.py            # 全量枚举 + 探测厂商集合
-    python tools/probe_hid.py --json     # 机器可读输出，便于贴到 issue
+    python tools/probe_hid.py              # 全量枚举 + 探测厂商集合
+    python tools/probe_hid.py --json       # 机器可读输出
+    python tools/probe_hid.py --report     # 脱敏诊断报告（只收集 AJ179 / AJ159）
+    python tools/probe_hid.py --report --json
 
-输出三段：
-  1. 所有 HID 设备（VID:PID / usage_page / usage / 接口号）
-  2. 厂商私有集合（usage_page >= 0xFF00）的 feature report 探测（相同结构自动合并）
-  3. 厂商集合上的 input report 监听（部分型号由设备主动推送状态，如星闪版）
-
-把整段输出贴出来即可判断支持与否。
+`--report` 只汇总两款受支持型号相关的 VID 字段、当前读数、配置摘要和
+最近错误日志，不包含设备路径与用户名，适合贴到 issue 或远程排查。
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
+import platform
 import sys
 import time
+from pathlib import Path
 
 import hid
 
-# 已知同族：VID -> 方案说明
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+# 已知设备：VID -> 型号说明（仅两款受支持型号）
 KNOWN_VIDS = {
-    0x3151: "SONiX 方案，本项目直接支持（AJ179 APEX，含底座时钟）",
-    0x7768: "NearLink 星闪方案，本项目直接支持（AJ159 星闪版，无底座时钟）",
-    0x248A: "AJAZZ 2.4G 接收器，未适配",
-    0x249A: "AJAZZ 2.4G 接收器别名，未适配",
-    0x25A7: "常见国产 2.4G 方案，未适配",
-    0x373B: "常见国产 2.4G 方案，未适配",
+    0x3151: "AJ179 APEX（2.4G / 有线，含底座时钟）",
+    0x7768: "AJ159 星闪版（NearLink，无底座时钟）",
 }
 
 SUPPORTED_VID = 0x3151
@@ -100,7 +102,7 @@ def _probe_feature(collection: dict) -> list[dict]:
     return list(groups.values())
 
 
-def _listen_input(collection: dict) -> list[dict]:
+def _listen_input(collection: dict, seconds: float = INPUT_LISTEN_SECONDS) -> list[dict]:
     """监听设备主动推送的 input report（部分方案的唯一获取途径）。"""
     seen: dict[str, int] = {}
     handle = hid.device()
@@ -109,7 +111,7 @@ def _listen_input(collection: dict) -> list[dict]:
     except OSError:
         return []
     try:
-        deadline = time.time() + INPUT_LISTEN_SECONDS
+        deadline = time.time() + seconds
         while time.time() < deadline:
             try:
                 data = handle.read(64, timeout_ms=200)
@@ -138,25 +140,239 @@ def _battery_hint(body: bytes) -> str:
     return ""
 
 
+# ---------- 脱敏诊断报告 ----------
+
+
+_STATE_CN = {"wireless": "使用中", "charging": "充电中", "sleeping": "休眠中", "absent": "未连接"}
+
+
+def _pct_text(percent) -> str:
+    return f"{percent}%" if isinstance(percent, int) else "—"
+
+
+def _effective_config() -> dict:
+    """展示生效配置（含默认值），避免没有 config.json 时满屏 None。"""
+    summary = {"low_threshold": "20%", "poll_seconds": "60 秒", "clock_sync": "开"}
+    try:
+        import aj179_tray as tray
+
+        cfg = tray.load_config()
+        summary["low_threshold"] = (
+            "关闭" if cfg.get("low_threshold") == 0 else f"{cfg.get('low_threshold')}%"
+        )
+        summary["poll_seconds"] = tray.poll_label(cfg.get("poll_seconds"))
+        summary["clock_sync"] = "开" if cfg.get("clock_sync") else "关"
+    except Exception:
+        pass
+    return summary
+
+
+def _tail_error_log(max_lines: int = 40) -> list[str]:
+    path = ROOT / "error.log"
+    if not path.exists():
+        return []
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()[-max_lines:]
+    except OSError:
+        return []
+    home = str(Path.home())
+    user = os.environ.get("USERNAME") or ""
+    cleaned = []
+    for line in lines:
+        line = line.replace(home, "%USERPROFILE%")
+        if user:
+            line = line.replace(user, "%USER%")
+        cleaned.append(line)
+    return cleaned
+
+
+def _status_summary() -> dict:
+    import aj179_battery as core
+    import theme
+
+    try:
+        status = core.read_status()
+    except Exception as exc:  # 诊断工具本身不能因为设备异常而失败
+        return {"error": f"{type(exc).__name__}: {exc}"}
+    protocol = status.protocol or core.active_protocol()
+    return {
+        "model": theme.model_name(protocol),
+        "protocol": protocol or None,
+        "state": status.state,
+        "percent": status.percent,
+        "charging": bool(status.charging),
+        "updated_at": status.updated_at,
+        "product": status.product,
+        "raw": status.raw.hex(" ") if status.raw else None,
+        "clock_available": bool(core.dock_clock_available()),
+    }
+
+
+def build_report() -> dict:
+    """只收集与两款受支持设备相关的字段，且不包含设备路径/用户名。"""
+    all_devices = _enumerate()
+    supported = [d for d in all_devices if d["vid"] in KNOWN_VIDS]
+    status = _status_summary()
+
+    devices_public = []
+    for d in supported:
+        devices_public.append(
+            {
+                "vid_pid": d["vid_pid"],
+                "model": KNOWN_VIDS[d["vid"]].split("（")[0],
+                "usage_page": f"0x{d['usage_page']:04X}",
+                "usage": f"0x{d['usage']:04X}",
+                "interface": d["interface"],
+                "manufacturer": d["manufacturer"],
+                "product": d["product"],
+            }
+        )
+
+    vendor_probe = []
+    for c in supported:
+        if c["usage_page"] < 0xFF00:
+            continue
+        groups = _probe_feature(c)
+        vendor_probe.append(
+            {
+                "vid_pid": c["vid_pid"],
+                "model": KNOWN_VIDS[c["vid"]].split("（")[0],
+                "usage_page": f"0x{c['usage_page']:04X}",
+                "usage": f"0x{c['usage']:04X}",
+                "interface": c["interface"],
+                "feature_reports": [
+                    {
+                        "report_ids": [f"0x{i:02X}" for i in g["ids"]],
+                        "len": g["len"],
+                        "hex": g["hex"],
+                    }
+                    for g in groups
+                    if "error" not in g
+                ],
+                "probe_error": next((g["error"] for g in groups if "error" in g), None),
+                "input_reports": _listen_input(c, 1.0),
+            }
+        )
+
+    model = status.get("model") if isinstance(status, dict) else ""
+    if model:
+        state_cn = _STATE_CN.get(status.get("state"), status.get("state") or "状态未知")
+        verdict = f"检测到 {model}：{state_cn}，电量 {_pct_text(status.get('percent'))}"
+    elif supported:
+        verdict = "检测到 AJ179 / AJ159 相关接口，但当前没有拿到读数，请查看厂商集合探测与错误日志"
+    else:
+        verdict = "未检测到 AJ179 APEX 或 AJ159 星闪版"
+
+    config = _effective_config()
+
+    return {
+        "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "environment": {
+            "os": platform.platform(),
+            "python": platform.python_version(),
+            "project_dir": ROOT.name,
+        },
+        "verdict": verdict,
+        "status": status,
+        "config": config,
+        "devices": devices_public,
+        "vendor_probe": vendor_probe,
+        "error_log": _tail_error_log(),
+        "note": "只读报告：仅包含 AJ179 / AJ159 相关字段，已去除设备路径与用户名。",
+    }
+
+
+def render_report_text(report: dict) -> str:
+    env = report["environment"]
+    lines = [
+        "=" * 64,
+        "AJAZZ 电量诊断报告（AJ179 APEX / AJ159 星闪版，只读）",
+        f"生成时间：{report['generated_at']}",
+        f"运行环境：{env['os']} · Python {env['python']} · 项目目录 {env['project_dir']}",
+        "=" * 64,
+        "[结论] " + report["verdict"],
+    ]
+    status = report.get("status") or {}
+    if "error" in status:
+        lines.append(f"[读数] 读取异常：{status['error']}")
+    else:
+        state_cn = _STATE_CN.get(status.get("state"), status.get("state") or "状态未知")
+        lines.append(
+            "[读数] "
+            f"型号={status.get('model') or '—'} 协议={status.get('protocol') or '—'} "
+            f"状态={state_cn} 电量={_pct_text(status.get('percent'))} "
+            f"充电={'是' if status.get('charging') else '否'} "
+            f"底座时钟可用={'是' if status.get('clock_available') else '否'}"
+        )
+        if status.get("raw"):
+            lines.append(f"       原始帧：{status['raw']}")
+
+    cfg = report.get("config") or {}
+    lines.append(
+        f"[配置] 低电提醒={cfg.get('low_threshold')} 刷新间隔={cfg.get('poll_seconds')} "
+        f"底座时钟={cfg.get('clock_sync')}"
+    )
+
+    lines.append(f"[相关 HID 集合] {len(report.get('devices') or [])} 个（仅 AJ179 / AJ159）")
+    for d in report.get("devices") or []:
+        lines.append(
+            f"  {d['vid_pid']}  {d['model']}  page={d['usage_page']} usage={d['usage']} "
+            f"if={d['interface']}  {d['manufacturer']} | {d['product']}"
+        )
+
+    lines.append(f"[厂商集合探测] {len(report.get('vendor_probe') or [])} 个")
+    for c in report.get("vendor_probe") or []:
+        lines.append(f"  --- {c['vid_pid']} {c['model']} page={c['usage_page']} usage={c['usage']} ---")
+        if c.get("probe_error"):
+            lines.append(f"    打开失败：{c['probe_error']}")
+        if not (c.get("feature_reports") or []):
+            lines.append("    feature：无可读数据")
+        for g in c.get("feature_reports") or []:
+            ids = ",".join(g["report_ids"])
+            lines.append(f"    feature ids={ids} len={g['len']} {g['hex']}")
+        if not (c.get("input_reports") or []):
+            lines.append("    input（1 秒监听）：无推送")
+        for p in c.get("input_reports") or []:
+            lines.append(f"    input x{p['count']} {p['hex']}")
+
+    log_lines = report.get("error_log") or []
+    lines.append(f"[最近错误日志] {'无' if not log_lines else str(len(log_lines)) + ' 行'}")
+    for line in log_lines:
+        lines.append("  " + line)
+
+    lines.append("=" * 64)
+    lines.append(report.get("note", ""))
+    return "\n".join(lines)
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="HID 设备探测（只读）")
+    parser = argparse.ArgumentParser(description="HID 设备探测与只读诊断（仅 AJ179 / AJ159）")
     parser.add_argument("--json", action="store_true", help="输出 JSON")
+    parser.add_argument("--report", action="store_true", help="生成脱敏诊断报告（只读）")
     args = parser.parse_args()
+
+    if args.report:
+        report = build_report()
+        if args.json:
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+        else:
+            print(render_report_text(report))
+        return 0
 
     devices = _enumerate()
     vids = {d["vid"] for d in devices}
     vendor = [d for d in devices if d["usage_page"] >= 0xFF00]
 
     if SUPPORTED_VID in vids and NEARLINK_VID in vids:
-        verdict = "同时检测到 0x3151 与 0x7768 设备：两套协议均已支持，跑 python aj179_tray.py --once 验证读数"
+        verdict = "同时检测到 AJ179 与 AJ159 相关接口：两套协议均已支持，跑 python aj179_tray.py --once 验证读数"
     elif SUPPORTED_VID in vids:
-        verdict = "检测到 0x3151 设备（AJ179）：本项目应当可用，跑 python aj179_tray.py --once 验证读数"
+        verdict = "检测到 AJ179 相关接口（0x3151）：请跑 python aj179_tray.py --once 验证读数"
     elif NEARLINK_VID in vids:
-        verdict = "检测到 0x7768 星闪设备（AJ159）：本项目应当可用，跑 python aj179_tray.py --once 验证读数"
+        verdict = "检测到 AJ159 星闪版相关接口（0x7768）：请跑 python aj179_tray.py --once 验证读数"
     elif not devices:
         verdict = "未枚举到任何 HID 设备"
     else:
-        verdict = "未检测到 0x3151 / 0x7768，本项目的匹配条件不成立"
+        verdict = "未检测到 AJ179 APEX 或 AJ159 星闪版（匹配 0x3151 / 0x7768）"
 
     report = {
         "verdict": verdict,

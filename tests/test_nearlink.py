@@ -55,10 +55,10 @@ class NearLinkNodeTest(unittest.TestCase):
         self.assertFalse(core._nl_is_body({"product_id": core.NL_RECEIVER_PID, "product_string": "AJAZZ NearLink"}))
 
     def test_known_body_pid(self):
-        self.assertTrue(core._nl_is_body({"product_id": 0x6D25, "product_string": "AJ159 NL P"}))
+        self.assertTrue(core._nl_is_body({"product_id": 0x6D25, "product_string": "AJ159 星闪版"}))
 
     def test_body_by_product_name(self):
-        self.assertTrue(core._nl_is_body({"product_id": 0x9999, "product_string": "AJ159 NL P"}))
+        self.assertTrue(core._nl_is_body({"product_id": 0x9999, "product_string": "AJ159 星闪版"}))
 
     def test_generic_nearlink_is_receiver(self):
         self.assertFalse(core._nl_is_body({"product_id": 0x9999, "product_string": "AJAZZ NearLink"}))

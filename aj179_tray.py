@@ -23,10 +23,14 @@ from pathlib import Path
 
 import aj179_battery as core
 import alerts
+import theme
 import usage
 
 APP_NAME = "AJAZZ 电量"
-REFRESH_SECONDS = 60
+DEFAULT_POLL_SECONDS = 60
+POLL_CHOICES = (30, 60, 120, 300)
+POLL_LABELS = {30: "30 秒", 60: "60 秒", 120: "2 分钟", 300: "5 分钟"}
+REFRESH_SECONDS = DEFAULT_POLL_SECONDS  # 兼容旧引用，实际使用配置值
 SLEEPING_RETRY_SECONDS = 15  # 休眠/读不到时缩短间隔，醒来能快点显示
 CLOCK_SYNC_SECONDS = 30  # 底座会在几分钟内把时钟重置回 00:00，必须定时重发
 GRACE_SECONDS = 1800  # 休眠后保留上次读数的最长时间
@@ -74,8 +78,24 @@ def log_error(context: str) -> None:
 # ---------- 配置 ----------
 
 
+def normalize_poll_seconds(value: object, default: int = DEFAULT_POLL_SECONDS) -> int:
+    try:
+        seconds = int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+    return seconds if seconds in POLL_CHOICES else default
+
+
+def poll_label(seconds: int) -> str:
+    return POLL_LABELS.get(int(seconds), f"{int(seconds)} 秒")
+
+
 def load_config() -> dict:
-    defaults = {"clock_sync": True, "low_threshold": alerts.DEFAULT_THRESHOLD}
+    defaults = {
+        "clock_sync": True,
+        "low_threshold": alerts.DEFAULT_THRESHOLD,
+        "poll_seconds": DEFAULT_POLL_SECONDS,
+    }
     try:
         with open(CONFIG_FILE, "r", encoding="utf-8") as fh:
             data = json.load(fh)
@@ -84,6 +104,7 @@ def load_config() -> dict:
     except (OSError, ValueError):
         pass
     defaults["low_threshold"] = alerts.normalize_threshold(defaults.get("low_threshold"))
+    defaults["poll_seconds"] = normalize_poll_seconds(defaults.get("poll_seconds"))
     return defaults
 
 
@@ -140,9 +161,10 @@ def _detail_text(
     last: core.Status | None,
     clock_line: str | None = None,
     usage_line: str | None = None,
+    poll_seconds: int | None = None,
 ) -> str:
     if status.state == core.STATE_WIRELESS:
-        head = f"电量：{status.percent}%（放电中）"
+        head = f"电量：{status.percent}%（使用中）"
     elif status.state == core.STATE_CHARGING:
         head = (
             f"电量：{status.percent}%（充电中）"
@@ -155,13 +177,18 @@ def _detail_text(
         head = "电量：未检测到鼠标（接收器未插或鼠标断电）"
 
     lines = [head]
-    if status.product:
+    model = theme.model_name(status.protocol or "")
+    if model:
+        lines.append(f"设备：{model}")
+    elif status.product:
         lines.append(f"设备：{status.product}")
     if status.protocol:
         lines.append(f"协议：{_protocol_label(status.protocol)}")
     lines.append(f"更新时间：{status.updated_at}")
     if usage_line:
         lines.append(usage_line)
+    if poll_seconds is not None:
+        lines.append(f"刷新间隔：{poll_label(poll_seconds)}")
     if clock_line:
         lines.append(clock_line)
     if status.raw:
@@ -193,9 +220,11 @@ class Tray:
         self._refresh_lock = threading.RLock()
         self._event_lock = threading.Lock()
         self._event_gen = 0
+        self._suspended = threading.Event()
 
         self.config = load_config()
         self.alert_policy = alerts.AlertPolicy(threshold=self.config["low_threshold"])
+        self._notice_reminder = alerts.AlertReminder()
         self.tracker = usage.Tracker(USAGE_FILE)
         self._clock_ok = False
         self._clock_at: float | None = None
@@ -203,13 +232,18 @@ class Tray:
         self.protocol = core.active_protocol()
         self.clock_supported = core.dock_clock_available()
 
-        # 原生窗口线程：卡片显示 + USB 插拔 / 电源唤醒事件
-        self.host = WinHost(on_device_change=self._on_device_change, on_resume=self._on_resume)
+        # 原生窗口线程：卡片显示 + USB 插拔 / 电源挂起与唤醒事件
+        self.host = WinHost(
+            on_device_change=self._on_device_change,
+            on_resume=self._on_resume,
+            on_suspend=self._on_suspend,
+        )
 
         menu_items = [
             pystray.MenuItem("打开电量卡片", self.show_card, default=True),
             pystray.MenuItem(lambda item: self.tracker.menu_text(), None, enabled=False),
             pystray.MenuItem("立即刷新", self.refresh),
+            pystray.MenuItem("刷新间隔", self._poll_menu()),
             pystray.MenuItem("低电提醒", self._alert_menu()),
             pystray.Menu.SEPARATOR,
         ]
@@ -261,9 +295,40 @@ class Tray:
             items.append(pystray.MenuItem(label, make_action(value), checked=make_checked(value)))
         return pystray.Menu(*items)
 
+    def _poll_menu(self):
+        pystray = self._pystray
+
+        def make_action(v):
+            def action(icon, item):
+                self.set_poll_seconds(v)
+
+            return action
+
+        def make_checked(v):
+            def checked(item):
+                return self._poll_seconds() == v
+
+            return checked
+
+        return pystray.Menu(
+            *[
+                pystray.MenuItem(
+                    poll_label(value),
+                    make_action(value),
+                    checked=make_checked(value),
+                )
+                for value in POLL_CHOICES
+            ]
+        )
+
+    def _poll_seconds(self) -> int:
+        return normalize_poll_seconds(self.config.get("poll_seconds", DEFAULT_POLL_SECONDS))
+
     # ---------- 数据 ----------
 
     def refresh(self, icon=None, item=None) -> None:
+        if self._suspended.is_set():
+            return
         try:
             with self._refresh_lock:
                 self._refresh_locked()
@@ -295,11 +360,23 @@ class Tray:
 
         # 低电 / 满电提醒：滞回逻辑在 alerts.py 中，这里只负责展示
         fresh = status.state in (core.STATE_WIRELESS, core.STATE_CHARGING)
+        now = time.monotonic()
         alert = self.alert_policy.on_sample(
             status.state, status.percent, charging=status.charging, fresh=fresh
         )
+        notice = alert
         if alert is not None:
-            title, body = alerts.notify_text(alert)
+            self._notice_reminder.submit(alert, now)
+        else:
+            notice = self._notice_reminder.observe(
+                status.state,
+                status.percent,
+                charging=status.charging or status.state == core.STATE_CHARGING,
+                fresh=fresh,
+                now=now,
+            )
+        if notice is not None:
+            title, body = alerts.notify_text(notice)
             try:
                 self.icon.notify(body, title)
             except Exception:
@@ -318,29 +395,37 @@ class Tray:
             return self.last
         return None
 
+    def _display_protocol(self, status: core.Status) -> str:
+        """当前应展示的协议/型号：完全未连接时不沿用过期的型号。"""
+        if status.protocol:
+            return status.protocol
+        return "" if status.state == core.STATE_ABSENT else self.protocol
+
     def _apply(self, status: core.Status) -> None:
+        model = theme.model_name(self._display_protocol(status))
+        head = model or APP_NAME
         icon_percent = status.percent
         icon_dim = False
         if status.state == core.STATE_WIRELESS:
             tooltip = (
-                f"{APP_NAME}\n电量 {status.percent}%"
+                f"{head}\n电量 {status.percent}%"
                 f"\n自上次充电：{self.tracker.text()}"
                 f"\n更新于 {status.updated_at}"
             )
         elif status.state == core.STATE_CHARGING:
             if status.percent is not None:
-                tooltip = f"{APP_NAME}\n充电中 · 电量 {status.percent}%\n更新于 {status.updated_at}"
+                tooltip = f"{head}\n充电中 · 电量 {status.percent}%\n更新于 {status.updated_at}"
             else:
-                tooltip = f"{APP_NAME}\n充电中（已接入 USB）"
+                tooltip = f"{head}\n充电中（已接入 USB）"
         elif status.state == core.STATE_SLEEPING:
-            tooltip = f"{APP_NAME}\n鼠标休眠中"
+            tooltip = f"{head}\n鼠标休眠中"
             last = self._recent_last()
             if last is not None:
                 icon_percent = last.percent
                 icon_dim = True
                 tooltip += f"\n上次读数 {last.percent}%（{last.updated_at}）"
         else:
-            tooltip = f"{APP_NAME}\n未检测到鼠标"
+            tooltip = f"{head}\n未检测到鼠标"
 
         try:
             self.icon.icon = self._make_icon(icon_percent, status.charging, dim=icon_dim)
@@ -367,11 +452,12 @@ class Tray:
         threshold = int(self.config.get("low_threshold", 20))
         alert_text = "低电提醒已关闭" if threshold == alerts.DISABLED else f"低电提醒 {threshold}%"
         proto_label = "NearLink 星闪" if self.protocol == core.PROTO_NEARLINK else (
-            "2.4G 接收器" if self.protocol == core.PROTO_SONIX else "—"
+            "2.4G 无线" if self.protocol == core.PROTO_SONIX else "—"
         )
+        model = theme.model_name(self._display_protocol(status))
         return CardData(
             title=APP_NAME,
-            device=status.product or "未检测到设备",
+            device=model or "未检测到设备",
             state=status.state,
             percent=percent,
             dim=dim,
@@ -396,16 +482,30 @@ class Tray:
             self.last,
             self._clock_line() if self.clock_supported else None,
             self.tracker.detail_text(),
+            poll_seconds=self._poll_seconds(),
         )
         threading.Thread(target=show_message, args=(APP_NAME, text), daemon=True).start()
 
-    # ---------- 低电提醒阈值 ----------
+    # ---------- 低电提醒阈值与刷新间隔 ----------
 
     def set_threshold(self, value: int) -> None:
         value = alerts.normalize_threshold(value)
         self.config["low_threshold"] = value
         save_config(self.config)
         self.alert_policy = alerts.AlertPolicy(threshold=value)
+        self._notice_reminder = alerts.AlertReminder()
+        try:
+            self.icon.update_menu()
+        except Exception:
+            pass
+        if self.host.is_visible():
+            self.host.update_card(self._build_card_data())
+
+    def set_poll_seconds(self, value: int) -> None:
+        value = normalize_poll_seconds(value)
+        self.config["poll_seconds"] = value
+        save_config(self.config)
+        self._wake.set()  # 让轮询循环按新间隔重新等待
         try:
             self.icon.update_menu()
         except Exception:
@@ -436,6 +536,8 @@ class Tray:
 
     def _sync_clock(self) -> None:
         if not self.clock_supported or not self.config.get("clock_sync"):
+            return
+        if self._suspended.is_set():
             return
         ok = core.set_dock_clock()
         self._clock_ok = ok
@@ -469,6 +571,8 @@ class Tray:
             with self._event_lock:
                 if gen != self._event_gen:
                     return
+            if self._suspended.is_set():
+                return
             self.refresh()
             for extra in retries:
                 if self._stop.is_set() or self._has_reading():
@@ -478,6 +582,8 @@ class Tray:
                 with self._event_lock:
                     if gen != self._event_gen:
                         return
+                if self._suspended.is_set():
+                    return
                 self.refresh()
 
         threading.Thread(target=runner, name="event-refresh", daemon=True).start()
@@ -486,8 +592,16 @@ class Tray:
         # USB 插拔/接收器上电可能慢一拍，0.8 秒后刷一次，没读到再补几次
         self._schedule_event_refresh(0.8, (3.0, 6.0, 12.0))
 
+    def _on_suspend(self) -> None:
+        # 系统即将睡眠：停止一切 HID 读写，并取消尚未执行的补查
+        self._suspended.set()
+        with self._event_lock:
+            self._event_gen += 1
+        self._wake.set()
+
     def _on_resume(self) -> None:
         # 睡眠唤醒后句柄可能失效、底座固件也可能重启，稍等再刷新并重新对时
+        self._suspended.clear()
         self._schedule_event_refresh(2.0, (3.0, 5.0, 10.0, 15.0))
         if self.clock_supported and self.config.get("clock_sync"):
             threading.Thread(target=self._resync_clock_after_resume, daemon=True).start()
@@ -541,11 +655,13 @@ class Tray:
         while not self._stop.is_set():
             s = self.current
             sleeping = s is None or (s.percent is None and not s.charging)
-            delay = SLEEPING_RETRY_SECONDS if sleeping else REFRESH_SECONDS
+            delay = SLEEPING_RETRY_SECONDS if sleeping else self._poll_seconds()
             self._wake.wait(delay)
             if self._stop.is_set():
                 return
             self._wake.clear()
+            if self._suspended.is_set():
+                continue
             self.refresh()
 
     def _startup_retries(self) -> None:
@@ -564,10 +680,11 @@ class Tray:
         if self._stop.wait(3):
             return
         while not self._stop.is_set():
-            try:
-                self._sync_clock()
-            except Exception:
-                log_error("clock")
+            if not self._suspended.is_set():
+                try:
+                    self._sync_clock()
+                except Exception:
+                    log_error("clock")
             if self._stop.wait(CLOCK_SYNC_SECONDS):
                 return
 
@@ -653,16 +770,19 @@ def main() -> int:
         status = core.read_status()
         clock_ok = core.set_dock_clock() if core.dock_clock_available() else None
         track = usage.Tracker(USAGE_FILE)  # 只读，不改变累计状态
+        protocol = status.protocol or core.active_protocol()
         print(
             json.dumps(
                 {
                     "ok": status.state == core.STATE_WIRELESS,
-                    "protocol": status.protocol or core.active_protocol(),
+                    "protocol": protocol,
+                    "model": theme.model_name(protocol),
                     "state": status.state,
                     "product": status.product,
                     "percent": status.percent,
                     "charging": status.charging,
                     "updated_at": status.updated_at,
+                    "poll_seconds": load_config().get("poll_seconds", DEFAULT_POLL_SECONDS),
                     "clock_synced": clock_ok,
                     "usage": track.as_dict(),
                     "raw": status.raw.hex(" ") if status.raw else None,

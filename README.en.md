@@ -22,15 +22,18 @@ Talks to HID directly — no vendor driver, no network, no changes to your mouse
 
 - Tray icon shows the **battery percentage** (128 px master rendered at 4× and downsampled):
   green (>50%) / amber (21–50%) / red (≤20%), blue while charging; while asleep the last reading stays visible in grey for up to 30 minutes
-- **Left-click** the tray icon to open a borderless battery card: ring gauge, state, time since last charge,
+- **Left-click** the tray icon to open a borderless battery card: gradient ring gauge, dot status chip, time since last charge,
   last charge completion, dock clock / connection type, last update, alert threshold.
-  The card follows the light/dark taskbar theme and closes on click / focus loss
+  The card follows the light/dark taskbar theme; gauge, chip and ambient glow share one semantic palette per state,
+  and closes on click / focus loss
 - **Accumulated on-time since the last charge**, shown in the menu, tooltip and card
 - **Low-battery alerts**: one alert at the threshold (default 20%), plus 10% and 5% tiers; re-arms only after
   the level climbs 10 points above the threshold or charging begins; never fires while charging; notifies once when full.
-  Right-click → Low battery alert picks 15% / 20% / 25% / 30% / Off
+  Right-click → Low battery alert picks 15% / 20% / 25% / 30% / Off. If a low-battery state persists for 3 minutes
+  (e.g. the notification was swallowed by Focus Assist), at most one gentle reminder is sent
 - **Event-driven refresh**: USB plug/unplug and resume from sleep refresh immediately and resync the clock;
-  startup retries at 3 / 7 / 15 s; light 15 s retry while asleep, otherwise every 60 s
+  HID I/O pauses while the system is suspended; startup retries at 3 / 7 / 15 s; light 15 s retry while asleep;
+  otherwise 60 s by default, selectable 30 s / 60 s / 2 min / 5 min
 - **Dock OLED clock** (AJ179 only): pushes system time every 30 s; hidden automatically on NearLink
 - Run at login (`HKCU\...\Run`, no shortcut files), single instance, `error.log` for unexpected exceptions
 - `--once` prints JSON; `--quit` exits gracefully via a named event (no per-second file polling)
@@ -77,10 +80,11 @@ pythonw aj179_tray.py
 | Open battery card | Same as left click |
 | Since last charge: X | Accumulated on-time, read-only |
 | Refresh now | Read once |
+| Refresh interval | 30 s / 60 s / 2 min / 5 min (default 60 s) |
 | Low battery alert | 15% / 20% / 25% / 30% / Off |
 | Dock clock | Toggle clock sync (AJ179 only) |
 | Sync clock now | Force one clock update (AJ179 only) |
-| Diagnostics | State, product, protocol, usage, timestamp, raw HID frame as hex |
+| Diagnostics | State, current model, protocol, usage, refresh interval, timestamp, raw HID frame as hex |
 | Run at login | Registry autostart toggle |
 | Quit | Exit |
 
@@ -89,10 +93,12 @@ Re-toggle "Run at login" after moving the folder.
 ## CLI
 
 ```bash
-python aj179_tray.py --once         # one-shot JSON (protocol / clock_synced / usage)
+python aj179_tray.py --once         # one-shot JSON (model / protocol / poll_seconds / usage)
 python aj179_tray.py --sync-clock   # push the clock once (returns "no OLED dock" on NearLink)
 python aj179_tray.py --quit         # graceful exit of a running instance
 python aj179_battery.py             # human-readable state + protocol + raw frame
+python tools/probe_hid.py --report  # read-only redacted report (AJ179 / AJ159 fields only, no paths/usernames)
+python tools/probe_hid.py --report --json   # same as JSON
 ```
 
 `--once` reads `usage.json` without touching the counter.
@@ -147,7 +153,7 @@ collection `usage_page=0xFFB2, usage=0x0001`. Protocol verified on real AJ159 ha
 | Form factor | PID | Product string |
 |---|---|---|
 | Wireless receiver | `0x6425` | AJAZZ NearLink |
-| Wired mouse body | `0x6D25` etc. | AJ159 NL P etc. |
+| Wired mouse body | `0x6D25` | AJ159 NearLink |
 
 Read-only info query `class 0x05`:
 
@@ -160,7 +166,7 @@ reply: 06 05 24 00 00 01 | <35-byte value>
 
 - While asleep the receiver pushes `06 FA 02 00 00 01 00` (link tag 0x01 = 0) instead of waiting for a timeout.
 - Status push `06 FA 03 00 00 03 [percent] [flag]` also carries the level; the forwarded charging flag is always 1 and is ignored.
-- **Charging is detected by the mouse body being enumerated on USB** (`7768:6D25` etc.) — the body wired means charging;
+- **Charging is detected by the mouse body being enumerated on USB** (`7768:6D25`) — the body wired means charging;
   the receiver may stay connected. Battery may still be read from the body.
 - **Safety:** NearLink classes `0x12` / `0x31` clear the device's button mappings (observed during reverse engineering).
   This app only ever sends the read-only `class 0x05` query.
@@ -170,14 +176,16 @@ reply: 06 05 24 00 00 01 | <35-byte value>
 | Model | Platform | Status |
 |---|---|---|
 | AJ179 APEX (2.4G, OLED dock) | Sonix `0x3151` | ✅ Tested working (dock clock included) |
-| AJ159 NearLink / NL / NL P | NearLink `0x7768` | ✅ Tested working (no dock clock) |
+| AJ159 NearLink | NearLink `0x7768` | ✅ Tested working (no dock clock) |
 | Other models | — | Not supported; this project only targets the two above |
 
 Run the read-only probe if unsure:
 
 ```bash
-python tools/probe_hid.py          # human readable
-python tools/probe_hid.py --json   # paste into an issue
+python tools/probe_hid.py                   # human readable
+python tools/probe_hid.py --json            # paste into an issue
+python tools/probe_hid.py --report          # read-only redacted report (AJ179 / AJ159 only)
+python tools/probe_hid.py --report --json   # same as JSON
 ```
 
 ## Tests
@@ -190,7 +198,7 @@ python -m unittest discover -s tests -v
 
 A freshly installed `.venv` is about 28 MB, but only ~7 MB is ever imported; `setup.bat` runs
 `tools/slim_venv.py` to drop pip and the unused Pillow codecs (`slim.bat` for an existing venv).
-The card and layered window use only Pillow core and Win32 APIs — no new dependencies.
+The card and layered window use only Pillow core and Win32 APIs — no new dependencies; only `theme.py` was added for shared semantic colours and model names.
 
 ## Limitations
 

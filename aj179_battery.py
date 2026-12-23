@@ -55,7 +55,7 @@ import hid
 
 NL_VID = 0x7768
 NL_RECEIVER_PID = 0x6425  # 1K Nano NearLink 接收器
-NL_BODY_PIDS = {0x6D25}  # AJ159 NL P 本体（插线时枚举），其它型号未逐一收录
+NL_BODY_PIDS = {0x6D25}  # AJ159 星闪版本体（插线时枚举）
 NL_USAGE_PAGE = 0xFFB2
 NL_USAGE = 0x0001
 NL_REPORT_ID = 0x06

@@ -108,5 +108,46 @@ class AlertPolicyTest(unittest.TestCase):
         self.assertIn("充满", title)
 
 
+class AlertReminderTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.r = alerts.AlertReminder(remind_after=180, max_reminders=1)
+
+    def test_reminds_once_after_delay_if_still_low(self) -> None:
+        self.r.submit(alerts.Alert("low", 19, 20), now=1000)
+        self.assertIsNone(self.r.observe("wireless", 19, charging=False, fresh=True, now=1100))
+        rem = self.r.observe("wireless", 18, charging=False, fresh=True, now=1200)
+        self.assertIsNotNone(rem)
+        self.assertEqual((rem.kind, rem.percent), ("low", 18))
+        # 只补发一次
+        self.assertIsNone(self.r.observe("wireless", 18, charging=False, fresh=True, now=2000))
+
+    def test_charging_cancels_pending_reminder(self) -> None:
+        self.r.submit(alerts.Alert("low", 19, 20), now=0)
+        self.assertIsNone(self.r.observe("charging", 19, charging=True, fresh=True, now=300))
+        self.assertIsNone(self.r.observe("wireless", 10, charging=False, fresh=True, now=400))
+
+    def test_recovery_above_threshold_cancels(self) -> None:
+        self.r.submit(alerts.Alert("low", 19, 20), now=0)
+        self.assertIsNone(self.r.observe("wireless", 25, charging=False, fresh=True, now=50))
+        self.assertIsNone(self.r.observe("wireless", 18, charging=False, fresh=True, now=500))
+
+    def test_sleeping_pauses_but_does_not_fire(self) -> None:
+        self.r.submit(alerts.Alert("low", 19, 20), now=0)
+        self.assertIsNone(self.r.observe("sleeping", None, charging=False, fresh=False, now=300))
+        rem = self.r.observe("wireless", 19, charging=False, fresh=True, now=400)
+        self.assertIsNotNone(rem)
+
+    def test_new_alert_replaces_pending(self) -> None:
+        self.r.submit(alerts.Alert("low", 19, 20), now=0)
+        self.r.submit(alerts.Alert("critical", 10, 20), now=100)
+        self.assertIsNone(self.r.observe("wireless", 9, charging=False, fresh=True, now=200))
+        rem = self.r.observe("wireless", 9, charging=False, fresh=True, now=300)
+        self.assertEqual(rem.kind, "critical")
+
+    def test_charged_alert_not_reminded(self) -> None:
+        self.r.submit(alerts.Alert("charged", 100, 20), now=0)
+        self.assertIsNone(self.r.observe("wireless", 10, charging=False, fresh=True, now=500))
+
+
 if __name__ == "__main__":
     unittest.main()

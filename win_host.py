@@ -5,7 +5,7 @@ pystray 只提供托盘图标和菜单，没有悬浮卡片、也没有电源/�
   - 左键托盘图标时，把 Pillow 渲染好的卡片通过 UpdateLayeredWindow
     贴到屏幕右下角托盘上方，带圆角和阴影；点卡片或点外面自动收起。
   - 注册 USB 设备接口通知，接收器/充电线插拔时回调 on_device_change。
-  - 接收 WM_POWERBROADCAST，睡眠唤醒时回调 on_resume。
+  - 接收 WM_POWERBROADCAST，睡眠挂起回调 on_suspend、唤醒回调 on_resume。
 """
 
 from __future__ import annotations
@@ -171,6 +171,7 @@ DBT_DEVTYP_DEVICEINTERFACE = 0x0005
 DEVICE_NOTIFY_WINDOW_HANDLE = 0x0000
 GUID_DEVINTERFACE_USB_DEVICE = "{A5DCBF10-6530-11D2-901F-00C04FB951ED}"
 
+PBT_APMSUSPEND = 0x0004
 PBT_APMRESUMESUSPEND = 0x0007
 PBT_APMRESUMEAUTOMATIC = 0x0012
 
@@ -200,9 +201,10 @@ def detect_theme() -> str:
 
 
 class WinHost:
-    def __init__(self, on_device_change=None, on_resume=None) -> None:
+    def __init__(self, on_device_change=None, on_resume=None, on_suspend=None) -> None:
         self._on_device_change = on_device_change
         self._on_resume = on_resume
+        self._on_suspend = on_suspend
         self.hwnd: int | None = None
         self._ready = threading.Event()
         self._pending: CardData | None = None
@@ -316,13 +318,17 @@ class WinHost:
                         pass
             return 1
         if msg == WM_POWERBROADCAST:
-            if wparam in (PBT_APMRESUMESUSPEND, PBT_APMRESUMEAUTOMATIC):
+            if wparam == PBT_APMSUSPEND:
+                cb = self._on_suspend
+            elif wparam in (PBT_APMRESUMESUSPEND, PBT_APMRESUMEAUTOMATIC):
                 cb = self._on_resume
-                if cb:
-                    try:
-                        cb()
-                    except Exception:
-                        pass
+            else:
+                cb = None
+            if cb:
+                try:
+                    cb()
+                except Exception:
+                    pass
             return 1
         if msg == WM_CLOSE:
             user32.DestroyWindow(hwnd)
@@ -412,7 +418,7 @@ if __name__ == "__main__":
     host = WinHost()
     host.show_card(
         CardData(
-            device="AJAZZ 2.4G 8K",
+            device="AJ179 APEX",
             state="wireless",
             percent=92,
             usage_text="2 小时 15 分",
